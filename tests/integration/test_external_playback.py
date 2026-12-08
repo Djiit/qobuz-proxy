@@ -663,6 +663,117 @@ async def test_resume_clears_the_pause_marker(rig):
     assert not manager.is_renderer_active
 
 
+async def test_resume_from_pause_clears_the_pause_marker(rig):
+    """Resuming via SOAP Play must also clear the pause marker, so a later
+    standby while playing is still detected instead of treated as paused."""
+    backend, client, _, manager, _ = rig
+    _soundtouch(backend, client)
+    await backend.pause()
+    assert await backend.resume()
+    client.get_media_info.return_value = SOUNDTOUCH_IDLE_URI
+    client.get_track_uri.return_value = SOUNDTOUCH_IDLE_TRACK_URI
+    client.get_transport_info.return_value = "PAUSED_PLAYBACK"
+    assert await backend.check_external_playback()
+    assert not manager.is_renderer_active
+
+
+async def test_resume_reloads_track_when_soundtouch_entered_standby_while_paused(rig):
+    """We paused, the SoundTouch entered standby (qplay:// + invalidHost dummy),
+    and the user pressed Play in the app. Bare SOAP Play cannot wake standby, so
+    resume must reload the track and seek back to the paused position."""
+    backend, client, player, manager, tasks = rig
+    _soundtouch(backend, client)
+    backend._current_metadata = BackendTrackMetadata(
+        track_id="123", title="Song", artist="Artist", duration_ms=116000
+    )
+    backend._position_ms = 61000
+    player._state = PlaybackState.PAUSED
+    player._set_position(61000)
+    await backend.pause()
+
+    client.get_media_info.return_value = SOUNDTOUCH_IDLE_URI
+    client.get_track_uri.return_value = SOUNDTOUCH_IDLE_TRACK_URI
+    client.get_transport_info.return_value = "PAUSED_PLAYBACK"
+
+    batch = pb.QConnectBatch()
+    batch.messages.add(messageType=41).srvrRndrSetState.playingState = 2
+    await manager._handle_payload(
+        DecodedMessage(msg_type=MessageType.PAYLOAD, payload=batch.SerializeToString())
+    )
+    await asyncio.gather(*tasks)
+    tasks.clear()
+
+    client.set_av_transport_uri.assert_awaited_once()
+    assert client.set_av_transport_uri.await_args.args[0] == QOBUZ_URI
+    client.play.assert_awaited_once()
+    client.seek.assert_awaited_once_with(61000)
+    assert player.state == PlaybackState.PLAYING
+    assert backend._state == PlaybackState.PLAYING
+    assert backend._last_pause_at is None
+    assert not backend._external_playback
+    assert manager.is_renderer_active
+
+
+async def test_resume_from_standby_at_zero_does_not_seek(rig):
+    backend, client, _, _, _ = rig
+    _soundtouch(backend, client)
+    backend._position_ms = 0
+    await backend.pause()
+    client.get_media_info.return_value = SOUNDTOUCH_IDLE_URI
+    client.get_track_uri.return_value = SOUNDTOUCH_IDLE_TRACK_URI
+    client.get_transport_info.return_value = "PAUSED_PLAYBACK"
+
+    assert await backend.resume()
+    client.set_av_transport_uri.assert_awaited_once()
+    client.play.assert_awaited_once()
+    client.seek.assert_not_awaited()
+
+
+async def test_resume_from_standby_resets_position_when_seek_fails(rig):
+    backend, client, player, _, _ = rig
+    _soundtouch(backend, client)
+    backend._position_ms = 61000
+    player._set_position(61000)
+    await backend.pause()
+    client.get_media_info.return_value = SOUNDTOUCH_IDLE_URI
+    client.get_track_uri.return_value = SOUNDTOUCH_IDLE_TRACK_URI
+    client.get_transport_info.return_value = "PAUSED_PLAYBACK"
+    client.seek.return_value = False
+
+    assert await backend.resume()
+    client.seek.assert_awaited_once_with(61000)
+    assert backend._position_ms == 0
+    assert player._position_value_ms == 0
+
+
+async def test_resume_does_not_reload_after_stop(rig):
+    backend, client, _, _, _ = rig
+    _soundtouch(backend, client)
+    await backend.pause()
+    await backend.stop()
+    client.set_av_transport_uri.reset_mock()
+    client.play.reset_mock()
+
+    assert not await backend.resume()
+    client.set_av_transport_uri.assert_not_awaited()
+    client.play.assert_not_awaited()
+
+
+async def test_resume_from_standby_stops_if_released_mid_load(rig):
+    backend, client, _, manager, _ = rig
+    _soundtouch(backend, client)
+    await backend.pause()
+    client.get_media_info.return_value = SOUNDTOUCH_IDLE_URI
+    client.get_track_uri.return_value = SOUNDTOUCH_IDLE_TRACK_URI
+    client.get_transport_info.return_value = "PAUSED_PLAYBACK"
+    _release_during_load(backend, client, "", QOBUZ_URI)
+
+    assert not await backend.resume()
+    client.stop.assert_awaited_once()
+    assert backend._external_playback
+    assert not manager.is_renderer_active
+
+
 def _release_during_load(backend, client, media_uri_after, track_uri_after):
     """A source check flags a takeover while our SetAVTransportURI is in flight."""
 

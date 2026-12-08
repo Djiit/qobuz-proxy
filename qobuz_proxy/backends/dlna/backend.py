@@ -9,7 +9,7 @@ import hashlib
 import logging
 import re
 import time
-from typing import Awaitable, Callable, Optional, TYPE_CHECKING
+from typing import Awaitable, Callable, Literal, Optional, TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from qobuz_proxy.backends.base import AudioBackend
@@ -176,7 +176,7 @@ class DLNABackend(AudioBackend):
         expected = self._current_proxy_url
         if not expected:
             return not self._external_playback
-        if await self._owns_transport():
+        if await self._check_transport_ownership() in ("owned", "idle"):
             return True
         # upmpdcli 1.9+ clears CurrentURI when stopped. An idle renderer with
         # nothing loaded belongs to no other source, so the app may load onto it
@@ -266,6 +266,10 @@ class DLNABackend(AudioBackend):
 
     async def _owns_transport(self) -> bool:
         """Only control the current or armed Qobuz track; unknown sources fail closed."""
+        return await self._check_transport_ownership() == "owned"
+
+    async def _check_transport_ownership(self) -> Literal["owned", "idle", "unowned"]:
+        """Classify whether the renderer holds our track, idles on our placeholder, or neither."""
         if (
             self._external_playback
             or self._starting_playback
@@ -273,7 +277,7 @@ class DLNABackend(AudioBackend):
             or not self._client
             or not self._current_proxy_url
         ):
-            return False
+            return "unowned"
         expected = self._current_proxy_url
         armed_at_read = self._next_track_proxy_url
         current_uri = await self._read_current_uri()
@@ -285,9 +289,9 @@ class DLNABackend(AudioBackend):
             or expected != self._current_proxy_url
             or not current_uri
         ):
-            return False
+            return "unowned"
         if current_uri in (self._current_proxy_url, self._next_track_proxy_url):
-            return True
+            return "owned"
         # Sonos Stop resets TrackURI to the first entry of our retained queue,
         # even after gapless playback advanced to a later entry. Only accept
         # that exact URI following our own successful stop, while still stopped.
@@ -305,17 +309,17 @@ class DLNABackend(AudioBackend):
                 or self._last_stop_at is None
                 or current_uri != self._sonos_queue_head_url
             ):
-                return False
+                return "unowned"
             if not transport:
-                return False
+                return "unowned"
             if transport == "STOPPED":
                 logger.debug("[%s] Sonos reported Qobuz queue head after Stop", self.name)
-                return True
+                return "owned"
         # Renderers can briefly report the old source while loading our URI.
         if time.monotonic() - self._playback_started_at < PLAYBACK_START_GRACE_PERIOD_SECONDS:
-            return False
+            return "unowned"
         if await self._idle_after_our_stop(expected, current_uri):
-            return False
+            return "idle"
         # A skip's Play may have started or finished during the idle check.
         if (
             self._external_playback
@@ -323,7 +327,7 @@ class DLNABackend(AudioBackend):
             or self._stopping_playback
             or expected != self._current_proxy_url
         ):
-            return False
+            return "unowned"
         logger.warning(
             "[%s] Source mismatch: observed=%s expected=%s armed_at_read=%s armed_now=%s "
             "cached_state=%s last_successful_stop_age_s=%s",
@@ -344,7 +348,7 @@ class DLNABackend(AudioBackend):
         logger.info("[%s] External source took over; releasing Qobuz playback control", self.name)
         if self._on_external_playback:
             await self._on_external_playback()
-        return False
+        return "unowned"
 
     # =========================================================================
     # Lifecycle
@@ -602,11 +606,73 @@ class DLNABackend(AudioBackend):
 
         Returns True only when the renderer accepted the play command — a
         failed SOAP call must not be reported as a successful resume.
+
+        If a paused renderer dropped our track into its standby placeholder
+        (e.g. Bose SoundTouch entering standby while paused), reload the
+        current track and seek back to the saved position.
         """
-        if self._client and await self._owns_transport() and await self._client.play():
-            self._notify_state_change(PlaybackState.PLAYING)
-            return True
+        if not self._client:
+            return False
+        ownership = await self._check_transport_ownership()
+        if ownership == "owned":
+            if await self._client.play():
+                self._last_pause_at = None
+                self._notify_state_change(PlaybackState.PLAYING)
+                return True
+            return False
+        if ownership == "idle" and self._last_pause_at is not None and self._last_stop_at is None:
+            return await self._reload_paused_track()
         return False
+
+    async def _reload_paused_track(self) -> bool:
+        """Reload the current track on a renderer that entered standby while paused."""
+        url = self._current_proxy_url
+        if not self._client or not url:
+            return False
+
+        resume_position_ms = self._position_ms
+        content_type = "audio/mpeg" if url.lower().endswith(".mp3") else "audio/flac"
+        didl = (
+            self._build_didl(url, self._current_metadata, content_type)
+            if self._current_metadata is not None
+            else ""
+        )
+
+        self._starting_playback = True
+        try:
+            self._delivery_failures.pop(_proxy_key(url), None)
+            success = await self._play_via_transport(url, didl)
+            if self._external_playback:
+                if await self._read_current_uri() == url:
+                    await self._client.stop()
+                    logger.info("[%s] Stopped track reloaded after Qobuz was released", self.name)
+                return False
+            if not success:
+                return False
+
+            self._last_stop_at = None
+            self._last_pause_at = None
+            self._playback_started_at = time.monotonic()
+
+            if resume_position_ms > 0:
+                if await self._client.seek(resume_position_ms):
+                    self._position_ms = resume_position_ms
+                    self._furthest_position_ms = max(self._furthest_position_ms, resume_position_ms)
+                else:
+                    self._position_ms = 0
+                    self._furthest_position_ms = 0
+                    self._notify_position_update(0)
+            else:
+                self._position_ms = 0
+                self._furthest_position_ms = 0
+
+            self._notify_state_change(PlaybackState.PLAYING)
+            logger.info(
+                "[%s] Reloaded track from standby at %s", self.name, _format_ms(self._position_ms)
+            )
+            return True
+        finally:
+            self._starting_playback = False
 
     async def stop(self, *, next_track_id: Optional[str] = None) -> None:
         """Stop playback."""
@@ -626,6 +692,7 @@ class DLNABackend(AudioBackend):
             self._stopping_playback = False
         if stopped:
             self._last_stop_at = time.monotonic()
+            self._last_pause_at = None
             logger.info(
                 "[%s] Qobuz stopped transport: current=%s cleared_next=%s replacement_track_id=%s",
                 self.name,
